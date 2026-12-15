@@ -1,0 +1,19 @@
+[package]
+name = "asahi-battery-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Battery, power, temperature, and per-app/process Watt monitor TUI for Asahi Linux (and generic Linux laptops)"
+license = "MIT"
+repository = "https://github.com/fjordnode/asahi-battery-tui"
+readme = "README.md"
+keywords = ["asahi", "battery", "power", "tui", "linux"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
