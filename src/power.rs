@@ -751,6 +751,8 @@ struct ParsedStat {
 #[derive(Clone, Copy, Default)]
 struct CpuTickPair {
     busy: u64,
+    irq: u64,
+    online: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -779,6 +781,7 @@ pub struct ProcessPowerTracker {
 
     // Current UI-window accumulators
     window_started_at: Instant,
+    window_irq_ns: u64,
     window_kernel_e_busy_ns: u64,
     window_kernel_p_busy_ns: u64,
     window_procs: HashMap<ProcKey, WindowProcAccum>,
@@ -834,6 +837,7 @@ impl ProcessPowerTracker {
             prev_procs: HashMap::new(),
             name_cache: HashMap::new(),
             window_started_at: now,
+            window_irq_ns: 0,
             window_kernel_e_busy_ns: 0,
             window_kernel_p_busy_ns: 0,
             window_procs: HashMap::new(),
@@ -914,8 +918,7 @@ impl ProcessPowerTracker {
         self.rails.push(now, snap, battery_discharging_w);
     }
 
-    /// Lightweight ~500ms active-CPU poll (skips sleeping PIDs via `schedstat`,
-    /// tracks sub-second E/P core migrations and short-lived processes).
+    /// Sample process-wide CPU time and track sub-second E/P core migrations.
     pub fn subsample_cpu(&mut self) {
         let cur_cpu_ticks = read_per_cpu_stat();
         let mut kernel_e_busy_ns = 0u64;
@@ -924,6 +927,13 @@ impl ProcessPowerTracker {
         if !self.prev_per_cpu_ticks.is_empty() {
             for (cpu_id, cur) in cur_cpu_ticks.iter().enumerate() {
                 if let Some(prev) = self.prev_per_cpu_ticks.get(cpu_id) {
+                    if !cur.online || !prev.online {
+                        continue;
+                    }
+                    self.window_irq_ns += cur
+                        .irq
+                        .saturating_sub(prev.irq)
+                        .saturating_mul(self.clk_tck_ns);
                     let delta_busy_ns = cur
                         .busy
                         .saturating_sub(prev.busy)
@@ -951,16 +961,8 @@ impl ProcessPowerTracker {
             };
             seen_pids.insert(pid);
 
-            let sched_ns_opt = read_schedstat_ns(&format!("/proc/{pid}/schedstat"));
-
-            // Fast skip: if PID was already tracked and its scheduler nanosecond
-            // runtime is completely unchanged, it slept through the entire slice.
-            if let (Some(sched_ns), Some(prev)) = (sched_ns_opt, self.prev_procs.get(&pid)) {
-                if sched_ns == prev.run_time_ns {
-                    continue;
-                }
-            }
-
+            // /proc/PID/schedstat covers only the leader. A sleeping leader
+            // can have busy worker threads. Use thread-group utime + stime.
             let Some(st) = read_parsed_stat(&format!("/proc/{pid}/stat")) else {
                 continue;
             };
@@ -969,11 +971,17 @@ impl ProcessPowerTracker {
                 starttime: st.starttime,
             };
             let is_kthread = pid == 2 || st.ppid == 2;
-            let run_time_ns = sched_ns_opt.unwrap_or_else(|| {
-                st.utime
-                    .saturating_add(st.stime)
-                    .saturating_mul(self.clk_tck_ns)
-            });
+            let run_time_ns = st
+                .utime
+                .saturating_add(st.stime)
+                .saturating_mul(self.clk_tck_ns);
+            if self
+                .prev_procs
+                .get(&pid)
+                .is_some_and(|prev| prev.key == key && prev.run_time_ns == run_time_ns)
+            {
+                continue;
+            }
             let children_ticks = st.cutime.saturating_add(st.cstime);
 
             let name = self
@@ -1176,15 +1184,11 @@ impl ProcessPowerTracker {
                 ClusterKind::Efficiency => (proc_delta_ns, 0),
                 ClusterKind::Performance => (0, proc_delta_ns),
             }
-        } else if thread_sum < proc_delta_ns {
-            // A short-lived worker thread exited mid-slice; distribute residual
-            // proportionally to this process's observed cluster split.
-            let rem = proc_delta_ns - thread_sum;
-            let add_e = ((rem as u128 * e_ns as u128) / thread_sum as u128) as u64;
-            let add_p = rem.saturating_sub(add_e);
-            (e_ns + add_e, p_ns + add_p)
         } else {
-            (e_ns, p_ns)
+            // Thread samples may span several ticks or omit exited threads.
+            // Use them only as weights, preserving the process-wide total.
+            let e = (proc_delta_ns as u128 * e_ns as u128 / thread_sum as u128) as u64;
+            (e, proc_delta_ns - e)
         }
     }
 
@@ -1432,6 +1436,7 @@ impl ProcessPowerTracker {
             AttributionInputs {
                 wall_s,
                 wall_ns,
+                irq_ns: self.window_irq_ns,
                 kernel_e_busy_ns: self.window_kernel_e_busy_ns,
                 kernel_p_busy_ns: self.window_kernel_p_busy_ns,
                 agx_busy_delta_ns,
@@ -1456,6 +1461,7 @@ impl ProcessPowerTracker {
 
     fn reset_window(&mut self, now: Instant) {
         self.window_started_at = now;
+        self.window_irq_ns = 0;
         self.window_kernel_e_busy_ns = 0;
         self.window_kernel_p_busy_ns = 0;
         self.window_procs.clear();
@@ -1599,6 +1605,7 @@ impl ProcessPowerTracker {
 pub struct AttributionInputs {
     pub wall_s: f64,
     pub wall_ns: u64,
+    pub irq_ns: u64,
     pub kernel_e_busy_ns: u64,
     pub kernel_p_busy_ns: u64,
     pub agx_busy_delta_ns: Option<u64>,
@@ -2098,11 +2105,6 @@ fn compute_attribution(
 
     let hw_cpu_total_w = budgets.e_cpu_w.unwrap_or(0.0) + budgets.p_cpu_w.unwrap_or(0.0);
     let total_cpu_w = hw_cpu_total_w.max(sum_proc_cpu_w);
-    let user_cpu_ns: u64 = procs
-        .iter()
-        .filter(|p| !p.is_kernel_thread)
-        .map(|p| p.e_ns.saturating_add(p.p_ns))
-        .sum();
     let kthread_count = attributed_procs
         .iter()
         .filter(|p| p.is_kernel_thread)
@@ -2112,19 +2114,20 @@ fn compute_attribution(
         .filter(|p| p.is_kernel_thread)
         .map(|p| p.cpu_pct)
         .sum();
-    let kernel_total_busy_ns = inp
-        .kernel_e_busy_ns
-        .saturating_add(inp.kernel_p_busy_ns)
-        .max(sum_e_ns.saturating_add(sum_p_ns));
-    let kernel_and_irq_cpu_pct =
-        ((kernel_total_busy_ns.saturating_sub(user_cpu_ns) as f64 / wall_ns_f) * 100.0)
-            .max(kthread_cpu_pct);
+    // Unobserved tasks and sampling skew aren't evidence of kernel work.
+    // Apps already include time spent in system calls. Add only IRQ/softIRQ
+    // time and observed kernel threads, leaving other residual watts in baseline.
+    let kernel_and_irq_cpu_pct = kthread_cpu_pct + inp.irq_ns as f64 * 100.0 / wall_ns_f;
     let user_app_power_sum: f64 = app_entries.iter().filter_map(|r| r.est_power_w).sum();
-    let sum_user_gpu_w = sum_proc_gpu_w;
     let kernel_and_irq_w = effective_total_w.map(|tot| {
-        let user_cpu_est = (user_app_power_sum - sum_user_gpu_w).max(0.0);
-        (total_cpu_w - user_cpu_est)
-            .max(0.0)
+        let thread_w: f64 = attributed_procs
+            .iter()
+            .filter(|p| p.is_kernel_thread)
+            .filter_map(|p| p.power_w)
+            .sum();
+        let busy = inp.kernel_e_busy_ns.saturating_add(inp.kernel_p_busy_ns);
+        let irq_w = total_cpu_w * inp.irq_ns.min(busy) as f64 / busy.max(1) as f64;
+        (thread_w + irq_w.min((total_cpu_w - sum_proc_cpu_w).max(0.0)))
             .min((tot - user_app_power_sum).max(0.0))
     });
     if kernel_and_irq_cpu_pct >= 0.4 || kernel_and_irq_w.unwrap_or(0.0) >= 0.004 {
@@ -2563,11 +2566,19 @@ fn read_per_cpu_stat() -> Vec<CpuTickPair> {
     let Ok(data) = fs::read_to_string("/proc/stat") else {
         return Vec::new();
     };
+    parse_cpu_ticks(&data)
+}
+
+fn parse_cpu_ticks(data: &str) -> Vec<CpuTickPair> {
     let mut out = Vec::new();
     for line in data.lines() {
         let Some(rest) = line.strip_prefix("cpu") else {
             continue;
         };
+        // The aggregate line starts with whitespace, not a CPU number.
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
         let mut parts = rest.split_whitespace();
         let Some(id_str) = parts.next() else {
             continue;
@@ -2586,7 +2597,11 @@ fn read_per_cpu_stat() -> Vec<CpuTickPair> {
         if out.len() <= cpu_id {
             out.resize(cpu_id + 1, CpuTickPair::default());
         }
-        out[cpu_id] = CpuTickPair { busy };
+        out[cpu_id] = CpuTickPair {
+            busy,
+            irq: vals.iter().skip(5).take(2).sum(),
+            online: true,
+        };
     }
     out
 }
@@ -2831,6 +2846,7 @@ mod tests {
         AttributionInputs {
             wall_s: 3.0,
             wall_ns: 3_000_000_000,
+            irq_ns: 0,
             kernel_e_busy_ns: 0,
             kernel_p_busy_ns: 0,
             agx_busy_delta_ns: Some(agx_busy_ns),
@@ -3181,6 +3197,24 @@ mod tests {
             .pid_entries
             .iter()
             .any(|r| r.name == "irq/111-spi-hid-apple-irq"));
+    }
+
+    #[test]
+    fn irq_accounting_excludes_unattributed_user_time() {
+        let ticks = parse_cpu_ticks("cpu  987654 0 0 0 0 100 50 0\ncpu0 1 2 3 4 5 6 7 8\n");
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].irq, 13);
+        let mut inp = base_smc_inputs(4., 2., 0.2, 0.3, 0., 0);
+        inp.kernel_e_busy_ns = 4_200_000_000;
+        inp.irq_ns = 30_000_000;
+        let out = compute_attribution(&[], &HashMap::new(), inp);
+        let row = out
+            .app_entries
+            .iter()
+            .find(|r| r.kind == RowKind::KernelRollup)
+            .unwrap();
+        assert!((row.cpu_pct - 1.).abs() < 1e-6);
+        assert!(row.est_power_w.unwrap() < 0.01);
     }
 
     #[test]

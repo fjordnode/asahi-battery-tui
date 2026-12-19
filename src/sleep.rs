@@ -2,6 +2,43 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
+/// Signed net changes from the battery controller. Positive means charging.
+#[derive(Clone, Copy, Debug)]
+pub struct CounterDelta {
+    pub pct: f64,
+    pub wh: f64,
+}
+
+impl CounterDelta {
+    pub fn measure(
+        before: i64,
+        after: i64,
+        full_uah: i64,
+        before_v: f64,
+        after_v: f64,
+        seconds: u64,
+    ) -> Option<Self> {
+        let delta = after.checked_sub(before)?;
+        // Reject missing/stalled counters, resets and implausible rates.
+        // Negative readings and crossing zero are normal on Apple hardware.
+        if full_uah <= 0
+            || seconds == 0
+            || delta == 0
+            || delta.unsigned_abs() > full_uah as u64
+            || (delta as f64).abs() * 3600.0 > 2.0 * full_uah as f64 * seconds as f64
+            || ![before_v, after_v]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            pct: 100.0 * delta as f64 / full_uah as f64,
+            wh: delta as f64 * (before_v + after_v) / 2_000_000.0,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct SleepEvent {
     pub wake_time: u64,
@@ -10,6 +47,7 @@ pub struct SleepEvent {
     pub cap_after: f64,
     pub energy_before_wh: f64,
     pub energy_after_wh: f64,
+    pub counter: Option<CounterDelta>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,7 +62,8 @@ const NET_PCT_EPS: f64 = 0.2;
 
 impl SleepEvent {
     pub fn net_pct(&self) -> f64 {
-        self.cap_after - self.cap_before
+        self.counter
+            .map_or(self.cap_after - self.cap_before, |c| c.pct)
     }
 
     pub fn net_pct_per_hour(&self) -> f64 {
@@ -36,7 +75,8 @@ impl SleepEvent {
     }
 
     pub fn net_wh(&self) -> f64 {
-        self.energy_after_wh - self.energy_before_wh
+        self.counter
+            .map_or(self.energy_after_wh - self.energy_before_wh, |c| c.wh)
     }
 
     pub fn avg_net_power_w(&self) -> f64 {
@@ -94,7 +134,7 @@ impl SleepEvent {
     }
 
     pub fn to_csv(&self) -> String {
-        format!(
+        let mut row = format!(
             "{},{},{:.2},{:.2},{:.3},{:.3}",
             self.wake_time,
             self.duration_s,
@@ -102,7 +142,11 @@ impl SleepEvent {
             self.cap_after,
             self.energy_before_wh,
             self.energy_after_wh
-        )
+        );
+        if let Some(c) = self.counter {
+            row.push_str(&format!(",counter,{},{}", c.pct, c.wh));
+        }
+        row
     }
 
     pub fn from_csv(line: &str) -> Option<Self> {
@@ -117,6 +161,20 @@ impl SleepEvent {
             cap_after: p[3].parse().ok()?,
             energy_before_wh: p[4].parse().ok()?,
             energy_after_wh: p[5].parse().ok()?,
+            counter: match p.get(6..) {
+                Some(["counter", pct, wh, ..]) => pct
+                    .parse::<f64>()
+                    .ok()
+                    .zip(wh.parse::<f64>().ok())
+                    .filter(|(p, w)| {
+                        p.is_finite()
+                            && w.is_finite()
+                            && p.abs() <= 100.0
+                            && p.signum() == w.signum()
+                    })
+                    .map(|(pct, wh)| CounterDelta { pct, wh }),
+                _ => None,
+            },
         })
     }
 }
@@ -199,6 +257,38 @@ pub fn suspended_time() -> Option<std::time::Duration> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn counter_overrides_gauge_and_round_trips() {
+        let mut event = SleepEvent::from_csv("1797659039,23231,62.85,57.74,26.482,24.202").unwrap();
+        assert!(event.counter.is_none());
+        assert!((event.avg_net_power_w() + 0.3533).abs() < 0.001);
+        event.counter =
+            CounterDelta::measure(-862540, -903636, 3696000, 11.627, 11.697, event.duration_s);
+        let parsed = SleepEvent::from_csv(&event.to_csv()).unwrap();
+        assert!((parsed.avg_net_power_w() + 0.07427).abs() < 0.00001);
+        assert!((parsed.net_pct_per_hour() + 0.1723).abs() < 0.0001);
+        assert_eq!(parsed.cap_after, 57.74);
+        assert_eq!(parsed.energy_after_wh, 24.202);
+        assert!(
+            CounterDelta::measure(-100, 100, 3700000, 12., 12., 60)
+                .unwrap()
+                .wh
+                > 0.
+        );
+    }
+
+    #[test]
+    fn invalid_counter_uses_gauge() {
+        for (a, b) in [(1, 1), (i64::MIN, 1), (-1800000, 0)] {
+            assert!(CounterDelta::measure(a, b, 3700000, 12., 12., 60).is_none());
+        }
+        assert!(CounterDelta::measure(0, 1, 0, 12., 12., 60).is_none());
+        assert!(CounterDelta::measure(0, 1, 3700000, 0., 12., 60).is_none());
+        let ev = SleepEvent::from_csv("1,3600,50,49,20,19,counter,NaN,invalid").unwrap();
+        assert_eq!(ev.net_pct(), -1.);
+        assert_eq!(ev.net_wh(), -1.);
+    }
+
     fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
         (a - b).abs() <= eps
     }
@@ -212,6 +302,7 @@ mod tests {
             cap_after: 74.0,
             energy_before_wh: 38.0,
             energy_after_wh: 37.8,
+            counter: None,
         };
         assert!(approx_eq(ev.drain_pct(), 1.0, 1e-6));
         assert!(approx_eq(ev.drain_wh(), 0.2, 1e-6));
@@ -233,6 +324,7 @@ mod tests {
             cap_after: 88.0,
             energy_before_wh: 44.0,
             energy_after_wh: 43.0,
+            counter: None,
         };
         assert!(approx_eq(ev.drain_pct(), 2.0, 1e-6));
         assert!(approx_eq(ev.drain_pct_per_hour(), 1.0, 1e-6));
@@ -255,6 +347,7 @@ mod tests {
             cap_after: 56.0,
             energy_before_wh: 20.0,
             energy_after_wh: 20.8,
+            counter: None,
         };
         assert!(approx_eq(ev.net_pct(), 1.0, 1e-6));
         assert!(approx_eq(ev.net_pct_per_hour(), 1.0, 1e-6));
@@ -272,6 +365,7 @@ mod tests {
             cap_after: 70.1,
             energy_before_wh: 30.0,
             energy_after_wh: 30.02,
+            counter: None,
         };
         assert!(ev.direction() == SleepDirection::Flat);
     }
@@ -285,6 +379,7 @@ mod tests {
             cap_after: 64.9,
             energy_before_wh: 32.125,
             energy_after_wh: 31.812,
+            counter: None,
         };
         let line = ev.to_csv();
         let parsed = SleepEvent::from_csv(&line).expect("event should parse");

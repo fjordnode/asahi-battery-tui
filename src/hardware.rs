@@ -6,6 +6,7 @@ use std::{
 const POWER_SUPPLY_BASE: &str = "/sys/class/power_supply";
 
 pub struct Battery {
+    pub charge_full_uah: i64,
     pub capacity: f64,
     pub status: String,
     pub power_w: f64,
@@ -140,6 +141,10 @@ fn discover_at(base: &Path) -> PowerSourcePaths {
 
 // ── data readers ────────────────────────────────────────────────────────────
 
+pub fn read_charge_counter(path: &Path) -> Option<i64> {
+    read_attr_str(path, "charge_counter").parse().ok()
+}
+
 pub fn read_battery(battery_path: &Path, reference_uv: &mut Option<i64>) -> Option<Battery> {
     if !battery_path.exists() {
         return None;
@@ -260,6 +265,7 @@ pub fn read_battery(battery_path: &Path, reference_uv: &mut Option<i64>) -> Opti
     };
 
     Some(Battery {
+        charge_full_uah: charge_full_raw,
         capacity,
         status: if status.is_empty() {
             "Unknown".to_string()

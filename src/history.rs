@@ -438,6 +438,7 @@ mod tests {
             cap_after: 78.0,
             energy_before_wh: 40.0,
             energy_after_wh: 39.0,
+            counter: None,
         }];
 
         let tf = query_timeframe_at(&[], Timeframe::Hour1, 20, &sleep_log, now);
@@ -468,6 +469,7 @@ mod tests {
             cap_after: 106.0,
             energy_before_wh: 40.0,
             energy_after_wh: 41.0,
+            counter: None,
         }];
 
         let tf = query_timeframe_at(&[], Timeframe::Hour1, 20, &sleep_log, now);

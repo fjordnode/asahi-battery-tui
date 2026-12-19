@@ -38,6 +38,7 @@ const INITIAL_WARMUP_INTERVAL: Duration = Duration::from_millis(400);
 // ── Data types ──────────────────────────────────────────────────────────────
 
 struct PendingSleepEvent {
+    counter: Option<sleep::CounterDelta>,
     wake_time: u64,
     duration_s: u64,
     cap_before: f64,
@@ -254,6 +255,7 @@ fn detect_pending_sleep_event(
     }
 
     Some(PendingSleepEvent {
+        counter: None,
         wake_time: wall_now,
         duration_s: suspended,
         cap_before: last_capacity,
@@ -269,6 +271,7 @@ fn finalize_sleep_event(pending: PendingSleepEvent, bat: &Battery) -> SleepEvent
         cap_after: bat.capacity,
         energy_before_wh: pending.energy_before_wh,
         energy_after_wh: bat.energy_now_wh,
+        counter: pending.counter,
     }
 }
 
@@ -281,7 +284,7 @@ fn run_app(
     group_mode: GroupMode,
 ) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut pending_sleep_event: Option<PendingSleepEvent> = None;
+    let mut last_counter = None;
 
     prune_sleep_log(SLEEP_LOG_MAX_AGE_S);
     let mut sleep_log = load_sleep_log();
@@ -346,7 +349,11 @@ fn run_app(
             app.interval
         };
 
-        if warmup_pending && last_refresh.elapsed() >= effective_interval {
+        // Check before any new counter sample. Refresh immediately on resume,
+        // even if the display interval is long (monotonic clocks pause in sleep).
+        let suspended = sleep::suspended_time();
+        let resumed = matches!((app.last_suspend, suspended), (Some(a),Some(b)) if b.saturating_sub(a).as_secs() >= SLEEP_DETECT_THRESHOLD_S);
+        if !resumed && warmup_pending && last_refresh.elapsed() >= effective_interval {
             // Fast 400ms first process/power integral so the table populates right away
             if let Some(bat) = app
                 .battery_path
@@ -367,7 +374,12 @@ fn run_app(
             last_cpu_sample = now;
             warmup_pending = false;
             needs_draw = true;
-        } else if !warmup_pending && last_refresh.elapsed() >= app.interval {
+        } else if resumed || (!warmup_pending && last_refresh.elapsed() >= app.interval) {
+            let counter = app
+                .battery_path
+                .as_deref()
+                .and_then(hardware::read_charge_counter);
+            let wall_now = current_unix_secs();
             if is_dynamic_theme_name(THEME_NAMES[app.theme_idx]) {
                 app.theme = theme_for_index(app.theme_idx);
             }
@@ -420,18 +432,7 @@ fn run_app(
                 app.power_breakdown = power_tracker.last_breakdown.clone();
             }
 
-            let wall_now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-
             if let Some(bat) = bat {
-                if let Some(pending) = pending_sleep_event.take() {
-                    let event = finalize_sleep_event(pending, &bat);
-                    append_sleep_event(&event);
-                    app.sleep_log.push(event);
-                }
-
                 // History logging
                 if app.history_enabled {
                     let sample = HistorySample {
@@ -459,15 +460,28 @@ fn run_app(
                     }
                 }
 
-                let suspended = sleep::suspended_time();
-                if let Some(pending) = detect_pending_sleep_event(
+                if let Some(mut pending) = detect_pending_sleep_event(
                     app.last_suspend,
                     suspended,
                     app.last_capacity,
                     app.last_energy_wh,
                     wall_now,
                 ) {
-                    pending_sleep_event = Some(pending);
+                    if let (Some(pre), Some(post), Some(prev)) =
+                        (last_counter, counter, app.bat.as_ref())
+                    {
+                        pending.counter = sleep::CounterDelta::measure(
+                            pre,
+                            post,
+                            prev.charge_full_uah,
+                            prev.voltage_v,
+                            bat.voltage_v,
+                            pending.duration_s,
+                        );
+                    }
+                    let event = finalize_sleep_event(pending, &bat);
+                    append_sleep_event(&event);
+                    app.sleep_log.push(event);
                 }
                 if app.tick.is_multiple_of(500) {
                     prune_sleep_log(SLEEP_LOG_MAX_AGE_S);
@@ -478,13 +492,14 @@ fn run_app(
                         app.sleep_log.retain(|e| e.wake_time >= sleep_cutoff);
                     }
                 }
+                last_counter = counter;
                 app.last_suspend = suspended;
                 app.last_capacity = bat.capacity;
                 app.last_energy_wh = bat.energy_now_wh;
                 app.bat = Some(bat);
             } else {
                 app.last_suspend = None;
-                pending_sleep_event = None;
+                last_counter = None;
                 reference_uv = None;
                 app.last_capacity = 0.0;
                 app.last_energy_wh = 0.0;
@@ -506,6 +521,11 @@ fn run_app(
                 last_rail_sample = Instant::now();
             }
             if last_cpu_sample.elapsed() >= CPU_SUBSAMPLE_INTERVAL {
+                // Bound awake time included before sleep to one CPU poll.
+                last_counter = app
+                    .battery_path
+                    .as_deref()
+                    .and_then(hardware::read_charge_counter);
                 power_tracker.subsample_cpu();
                 last_cpu_sample = Instant::now();
             }
@@ -642,6 +662,7 @@ mod tests {
 
     fn demo_battery(capacity: f64, energy_now_wh: f64) -> Battery {
         Battery {
+            charge_full_uah: 3700000,
             capacity,
             status: "Discharging".to_string(),
             power_w: 3.5,
@@ -745,6 +766,7 @@ mod tests {
     #[test]
     fn finalizes_sleep_event_using_confirmed_post_resume_sample() {
         let pending = PendingSleepEvent {
+            counter: None,
             wake_time: 1_090,
             duration_s: 90,
             cap_before: 45.12,
